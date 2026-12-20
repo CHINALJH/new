@@ -1,8 +1,11 @@
 // ============================================================
-// 完整 proxy.js —— 包含 InfinityFree AES 验证绕过逻辑
+// 完整 functions/proxy.js
+// 功能：
+// 1. 自动在服务端解密 InfinityFree 的 aes.js 挑战页，算出 __test Cookie 并重试
+// 2. 剥离 X-Frame-Options / CSP 等禁止 iframe 嵌入的响应头
+// 3. 修正相对路径（注入 <base>）并拦截站内链接/表单继续走代理
 // ============================================================
 
-// ---------- AES 解密（兼容 slowAES）----------
 const AES = (function () {
   const Sbox = [
     0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
@@ -22,48 +25,124 @@ const AES = (function () {
     0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
     0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
   ];
+
   const InvSbox = new Array(256);
   for (let i = 0; i < 256; i++) InvSbox[Sbox[i]] = i;
+
+  // 关键修复：补上 Rcon 定义
+  const Rcon = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
 
   function toNumbers(d) {
     const e = [];
     d.replace(/(..)/g, (m) => { e.push(parseInt(m, 16)); });
     return e;
   }
+
   function toHex(arr) {
-    return arr.map(b => (b < 16 ? '0' : '') + b.toString(16)).join('');
+    return arr.map(b => (b < 16 ? '0' : '') + (b & 0xff).toString(16)).join('');
   }
 
   function keyExpansion(key) {
-    const Nb = 4, Nk = key.length / 4, Nr = Nk + 6;
+    const Nb = 4;
+    const Nk = key.length / 4;
+    const Nr = Nk + 6;
     const w = new Array(Nb * (Nr + 1));
+
     for (let i = 0; i < Nk; i++) {
-      w[i] = (key[4*i] << 24) | (key[4*i+1] << 16) | (key[4*i+2] << 8) | key[4*i+3];
+      w[i] = (((key[4 * i] << 24) |
+               (key[4 * i + 1] << 16) |
+               (key[4 * i + 2] << 8) |
+               key[4 * i + 3]) >>> 0);
     }
+
     for (let i = Nk; i < Nb * (Nr + 1); i++) {
-      let temp = w[i-1];
+      let temp = w[i - 1];
       if (i % Nk === 0) {
-        // RotWord + SubWord + Rcon
         temp = ((temp << 8) | (temp >>> 24)) >>> 0;
-        temp = (Sbox[(temp >> 24) & 0xff] << 24) | (Sbox[(temp >> 16) & 0xff] << 16) |
-               (Sbox[(temp >> 8) & 0xff] << 8) | Sbox[temp & 0xff];
-        temp ^= (Rcon[i / Nk - 1] << 24);
+        temp = (((Sbox[(temp >>> 24) & 0xff] << 24) |
+                 (Sbox[(temp >>> 16) & 0xff] << 16) |
+                 (Sbox[(temp >>> 8) & 0xff] << 8) |
+                 Sbox[temp & 0xff]) >>> 0);
+        temp = (temp ^ ((Rcon[i / Nk - 1] << 24) >>> 0)) >>> 0;
       } else if (Nk > 6 && i % Nk === 4) {
-        temp = (Sbox[(temp >> 24) & 0xff] << 24) | (Sbox[(temp >> 16) & 0xff] << 16) |
-               (Sbox[(temp >> 8) & 0xff] << 8) | Sbox[temp & 0xff];
+        temp = (((Sbox[(temp >>> 24) & 0xff] << 24) |
+                 (Sbox[(temp >>> 16) & 0xff] << 16) |
+                 (Sbox[(temp >>> 8) & 0xff] << 8) |
+                 Sbox[temp & 0xff]) >>> 0);
       }
-      w[i] = w[i - Nk] ^ temp;
+      w[i] = (w[i - Nk] ^ temp) >>> 0;
     }
     return w;
   }
 
+  function addRoundKey(state, w, round) {
+    for (let c = 0; c < 4; c++) {
+      const word = w[round * 4 + c];
+      state[c * 4]     ^= (word >>> 24) & 0xff;
+      state[c * 4 + 1] ^= (word >>> 16) & 0xff;
+      state[c * 4 + 2] ^= (word >>> 8) & 0xff;
+      state[c * 4 + 3] ^= word & 0xff;
+    }
+  }
+
+  function invSubBytes(state) {
+    for (let i = 0; i < 16; i++) state[i] = InvSbox[state[i]];
+  }
+
+  function invShiftRows(state) {
+    const temp = state.slice();
+    state[1] = temp[13]; state[5] = temp[1]; state[9] = temp[5]; state[13] = temp[9];
+    state[2] = temp[10]; state[6] = temp[14]; state[10] = temp[2]; state[14] = temp[6];
+    state[3] = temp[7]; state[7] = temp[11]; state[11] = temp[15]; state[15] = temp[3];
+  }
+
+  function mul(a, b) {
+    let p = 0;
+    for (let i = 0; i < 8; i++) {
+      if (b & 1) p ^= a;
+      const hi = a & 0x80;
+      a = (a << 1) & 0xff;
+      if (hi) a ^= 0x1b;
+      b >>= 1;
+    }
+    return p;
+  }
+
+  function invMixColumns(state) {
+    for (let c = 0; c < 4; c++) {
+      const s0 = state[c * 4];
+      const s1 = state[c * 4 + 1];
+      const s2 = state[c * 4 + 2];
+      const s3 = state[c * 4 + 3];
+      state[c * 4]     = mul(s0, 14) ^ mul(s1, 11) ^ mul(s2, 13) ^ mul(s3, 9);
+      state[c * 4 + 1] = mul(s0, 9)  ^ mul(s1, 14) ^ mul(s2, 11) ^ mul(s3, 13);
+      state[c * 4 + 2] = mul(s0, 13) ^ mul(s1, 9)  ^ mul(s2, 14) ^ mul(s3, 11);
+      state[c * 4 + 3] = mul(s0, 11) ^ mul(s1, 13) ^ mul(s2, 9)  ^ mul(s3, 14);
+    }
+  }
+
+  function decryptBlock(block, w, Nr) {
+    const state = block.slice();
+    addRoundKey(state, w, Nr);
+
+    for (let round = Nr - 1; round >= 1; round--) {
+      invShiftRows(state);
+      invSubBytes(state);
+      addRoundKey(state, w, round);
+      invMixColumns(state);
+    }
+
+    invShiftRows(state);
+    invSubBytes(state);
+    addRoundKey(state, w, 0);
+    return state;
+  }
+
   function decrypt(ciphertext, mode, key, iv) {
-    // 模式 2 对应 CBC；这里只实现 CBC 解密（InfinityFree 使用 mode=2）
-    const Nb = 4;
     const Nr = key.length / 4 + 6;
     const w = keyExpansion(key);
     const blockSize = 16;
-    let plaintext = [];
+    const plaintext = [];
     let prev = iv.slice();
 
     for (let i = 0; i < ciphertext.length; i += blockSize) {
@@ -77,95 +156,43 @@ const AES = (function () {
     return plaintext;
   }
 
-  function decryptBlock(block, w, Nr) {
-    const state = block.slice();
-    // AddRoundKey (last round key)
-    addRoundKey(state, w, Nr);
-    for (let round = Nr - 1; round >= 1; round--) {
-      invShiftRows(state);
-      invSubBytes(state);
-      addRoundKey(state, w, round);
-      invMixColumns(state);
-    }
-    invShiftRows(state);
-    invSubBytes(state);
-    addRoundKey(state, w, 0);
-    return state;
-  }
-
-  function addRoundKey(state, w, round) {
-    for (let c = 0; c < 4; c++) {
-      const word = w[round * 4 + c];
-      state[c * 4] ^= (word >> 24) & 0xff;
-      state[c * 4 + 1] ^= (word >> 16) & 0xff;
-      state[c * 4 + 2] ^= (word >> 8) & 0xff;
-      state[c * 4 + 3] ^= word & 0xff;
-    }
-  }
-  function invSubBytes(state) {
-    for (let i = 0; i < 16; i++) state[i] = InvSbox[state[i]];
-  }
-  function invShiftRows(state) {
-    const temp = state.slice();
-    state[1] = temp[13]; state[5] = temp[1]; state[9] = temp[5]; state[13] = temp[9];
-    state[2] = temp[10]; state[6] = temp[14]; state[10] = temp[2]; state[14] = temp[6];
-    state[3] = temp[7]; state[7] = temp[11]; state[11] = temp[15]; state[15] = temp[3];
-  }
-  function xtime(a) { return ((a << 1) ^ ((a & 0x80) ? 0x1b : 0)) & 0xff; }
-  function mul(a, b) {
-    let p = 0;
-    for (let i = 0; i < 8; i++) {
-      if (b & 1) p ^= a;
-      const hi = a & 0x80;
-      a = (a << 1) & 0xff;
-      if (hi) a ^= 0x1b;
-      b >>= 1;
-    }
-    return p;
-  }
-  function invMixColumns(state) {
-    for (let c = 0; c < 4; c++) {
-      const s0 = state[c*4], s1 = state[c*4+1], s2 = state[c*4+2], s3 = state[c*4+3];
-      state[c*4]   = mul(s0,14) ^ mul(s1,11) ^ mul(s2,13) ^ mul(s3,9);
-      state[c*4+1] = mul(s0,9)  ^ mul(s1,14) ^ mul(s2,11) ^ mul(s3,13);
-      state[c*4+2] = mul(s0,13) ^ mul(s1,9)  ^ mul(s2,14) ^ mul(s3,11);
-      state[c*4+3] = mul(s0,11) ^ mul(s1,13) ^ mul(s2,9)  ^ mul(s3,14);
-    }
-  }
-
-  return {
-    decrypt: decrypt,
-    toNumbers: toNumbers,
-    toHex: toHex,
-  };
+  return { decrypt, toNumbers, toHex };
 })();
 
-// ---------- 解析 InfinityFree 挑战页并计算 __test ----------
 function solveInfinityFreeChallenge(html) {
-  // 典型挑战页包含：
-  // var a=toNumbers("..."),b=toNumbers("..."),c=toNumbers("...");
-  // document.cookie="__test="+toHex(slowAES.decrypt(c,2,a,b))+...
-  const m = html.match(
-    /var\s+a\s*=\s*toNumbers\("([0-9a-fA-F]+)"\)\s*,\s*b\s*=\s*toNumbers\("([0-9a-fA-F]+)"\)\s*,\s*c\s*=\s*toNumbers\("([0-9a-fA-F]+)"\)/
-  );
-  if (!m) return null;
+  const mA = html.match(/var\s+a\s*=\s*toNumbers\(\s*["']([0-9a-fA-F]+)["']\s*\)/i);
+  const mB = html.match(/var\s+b\s*=\s*toNumbers\(\s*["']([0-9a-fA-F]+)["']\s*\)/i);
+  const mC = html.match(/var\s+c\s*=\s*toNumbers\(\s*["']([0-9a-fA-F]+)["']\s*\)/i);
 
-  const a = AES.toNumbers(m[1]); // key
-  const b = AES.toNumbers(m[2]); // IV
-  const c = AES.toNumbers(m[3]); // ciphertext
+  if (!mA || !mB || !mC) return null;
+
+  const a = AES.toNumbers(mA[1]);
+  const b = AES.toNumbers(mB[1]);
+  const c = AES.toNumbers(mC[1]);
 
   const decrypted = AES.decrypt(c, 2, a, b);
-  const testValue = AES.toHex(decrypted);
-  return testValue;
+  return AES.toHex(decrypted);
 }
 
-// ---------- 主代理逻辑 ----------
 export async function onRequest(context) {
   const { request } = context;
+
+  // 处理跨域预检
+  if (request.method === 'OPTIONS') {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        'access-control-allow-origin': '*',
+        'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
+        'access-control-allow-headers': '*',
+      },
+    });
+  }
 
   try {
     const requestUrl = new URL(request.url);
     const targetUrlParam = requestUrl.searchParams.get('url');
+
     if (!targetUrlParam) {
       return new Response("Query parameter 'url' is missing.", { status: 400 });
     }
@@ -180,33 +207,30 @@ export async function onRequest(context) {
       return new Response('Invalid url parameter.', { status: 400 });
     }
 
-    // 公共请求头
     const baseHeaders = {
       'User-Agent':
         request.headers.get('User-Agent') ||
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
       'Accept':
+        request.headers.get('Accept') ||
         'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
       'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
       'Referer': targetUrl.origin + '/',
     };
 
-    // 从浏览器 Cookie 中提取已有的 __test 值
     const incomingCookie = request.headers.get('cookie') || '';
     const existingTestMatch = incomingCookie.match(/(?:^|;\s*)__test=([^;]+)/);
     let testCookie = existingTestMatch ? existingTestMatch[1] : null;
 
-    let upstream;
+    let upstream = null;
     let htmlText = '';
-    let usedTestCookie = false;
 
-    // 最多尝试 2 次：首次可能返回挑战页，第二次带 __test Cookie 重试
-    for (let attempt = 0; attempt < 2; attempt++) {
+    // 最多尝试 3 次：首次拿到挑战页 -> 解密出 __test -> 带 Cookie 重试
+    for (let attempt = 0; attempt < 3; attempt++) {
       const headers = { ...baseHeaders };
 
       if (testCookie) {
         headers['Cookie'] = `__test=${testCookie}`;
-        usedTestCookie = true;
       } else if (incomingCookie) {
         headers['Cookie'] = incomingCookie;
       }
@@ -220,44 +244,29 @@ export async function onRequest(context) {
 
       const contentType = upstream.headers.get('content-type') || '';
 
-      // 只有 text/html 才可能是挑战页
       if (contentType.includes('text/html')) {
         const text = await upstream.text();
 
-        // 判断是否为 InfinityFree 的 aes.js 挑战页
         const isChallenge =
-          text.includes('slowAES.decrypt') &&
-          text.includes('/aes.js') &&
-          text.includes('__test=');
+          (text.includes('slowAES.decrypt') || text.includes('toNumbers(')) &&
+          text.includes('__test');
 
         if (isChallenge) {
           const solved = solveInfinityFreeChallenge(text);
           if (solved) {
             testCookie = solved;
-            continue; // 带着算出的 __test 重新请求
+            continue;
           }
-          // 如果算不出来，直接返回挑战页（不应发生）
           return new Response(text, {
             status: upstream.status,
             headers: { 'content-type': 'text/html; charset=utf-8' },
           });
         }
 
-        // 不是挑战页，说明拿到了真实页面
         htmlText = text;
-
-        // 如果真实页面里又设置了新的 __test Cookie，也捕获下来
-        const setCookies = typeof upstream.headers.getSetCookie === 'function'
-          ? upstream.headers.getSetCookie()
-          : [upstream.headers.get('set-cookie')].filter(Boolean);
-        for (const sc of setCookies) {
-          const m = sc.match(/__test=([^;]+)/);
-          if (m) testCookie = m[1];
-        }
-
-        break; // 成功拿到页面，跳出循环
+        break;
       } else {
-        // 非 HTML（CSS/JS/图片等），直接返回流
+        // 非 HTML 资源直接流式返回
         const headers = new Headers(upstream.headers);
         headers.delete('x-frame-options');
         headers.delete('content-security-policy');
@@ -266,6 +275,7 @@ export async function onRequest(context) {
         headers.delete('cross-origin-embedder-policy');
         headers.delete('cross-origin-resource-policy');
         headers.set('access-control-allow-origin', '*');
+
         return new Response(upstream.body, {
           status: upstream.status,
           statusText: upstream.statusText,
@@ -278,10 +288,8 @@ export async function onRequest(context) {
       return new Response('Failed to bypass InfinityFree challenge.', { status: 502 });
     }
 
-    // ---------- 构造最终响应 ----------
     const headers = new Headers(upstream.headers);
 
-    // 去掉禁止 iframe 嵌入的响应头
     headers.delete('x-frame-options');
     headers.delete('content-security-policy');
     headers.delete('content-security-policy-report-only');
@@ -290,10 +298,11 @@ export async function onRequest(context) {
     headers.delete('cross-origin-resource-policy');
     headers.set('access-control-allow-origin', '*');
 
-    // 保留并重写 Set-Cookie，去掉 Domain，允许 iframe 使用
+    // 重写 Set-Cookie：去掉 Domain，允许跨站 iframe 使用
     const setCookies = typeof upstream.headers.getSetCookie === 'function'
       ? upstream.headers.getSetCookie()
       : [upstream.headers.get('set-cookie')].filter(Boolean);
+
     headers.delete('set-cookie');
     for (let sc of setCookies) {
       sc = sc.replace(/;\s*Domain=[^;]+/gi, '');
@@ -306,10 +315,12 @@ export async function onRequest(context) {
       headers.append('set-cookie', sc);
     }
 
-    // 注入 <base> 和链接拦截脚本，保证站内跳转继续走代理
-    const baseTag = `<base href="${upstream.url || targetUrl.toString()}">`;
+    const finalUrl = upstream.url || targetUrl.toString();
+    const baseTag = `<base href="${finalUrl}">`;
+
     const eoToken = requestUrl.searchParams.get('eo_token') || '';
     const eoTime = requestUrl.searchParams.get('eo_time') || '';
+
     const injectScript = `
 <script>
 (function(){
@@ -317,6 +328,7 @@ export async function onRequest(context) {
   var eoToken = ${JSON.stringify(eoToken)};
   var eoTime = ${JSON.stringify(eoTime)};
   var targetOrigin = ${JSON.stringify(targetUrl.origin)};
+
   function toProxy(u) {
     try {
       var abs = new URL(u, document.baseURI);
@@ -328,6 +340,7 @@ export async function onRequest(context) {
     } catch(e) {}
     return u;
   }
+
   document.addEventListener('click', function(e) {
     var a = e.target && e.target.closest ? e.target.closest('a') : null;
     if (!a || !a.getAttribute('href')) return;
@@ -340,6 +353,7 @@ export async function onRequest(context) {
       else location.href = newHref;
     }
   }, true);
+
   document.addEventListener('submit', function(e) {
     var form = e.target;
     if (!form || form.tagName !== 'FORM') return;
